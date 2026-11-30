@@ -1,7 +1,7 @@
 {
     "name": "@flow-js/garmin-connect",
     "version": "1.7.0",
-    "description": "Makes it simple to interface with Garmin Connect to get or set any data point",
+    "description": "Unofficial TypeScript/JavaScript client for Garmin Connect: read and manage activities, workouts, training plans, health data, gear, courses, goals, badges and dog profiles.",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
     "scripts": {
