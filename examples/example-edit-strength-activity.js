@@ -1,24 +1,11 @@
-/**
- * Replace the exercise sets of a recorded strength training activity.
- *
- *   node examples/example-edit-strength-activity.js                      list recent strength activities
- *   node examples/example-edit-strength-activity.js <activityId>         preview, nothing is written
- *   node examples/example-edit-strength-activity.js <activityId> --apply write the sets
- *
- * Writing replaces ALL the sets of the activity, including those recorded by
- * your watch. The previous sets are saved to a JSON file first.
- *
- * The library has no method for this write yet, so the script calls the
- * endpoint with `put`. Garmin does not document it: check the result in Garmin
- * Connect after the first run.
- */
-const fs = require('fs');
 const { DateTime } = require('luxon');
-const { GarminConnect, EXERCISES_BY_CATEGORY } = require('../dist/index');
+const { GarminConnect } = require('../dist/index');
 
-// Edit the reps and weights to match what you did. One entry per set. For the
-// weighted push-ups and pull-ups, `kg` is the added weight only. Use `null` for
-// a bodyweight set.
+// The ID is the number at the end of the activity URL in Garmin Connect
+const ACTIVITY_ID = 123456789;
+
+// One entry per set. `kg` is the added weight for the weighted push-ups and
+// pull-ups, and the weight of one dumbbell for the overhead press.
 const sets = (reps, kg) => reps.map((r, i) => ({ reps: r, kg: kg[i] }));
 
 const COMPLETED_EXERCISES = [
@@ -60,81 +47,9 @@ const COMPLETED_EXERCISES = [
     {
         category: 'SHOULDER_PRESS',
         name: 'OVERHEAD_DUMBBELL_PRESS',
-        // Weight as you want it shown in Garmin Connect, here per dumbbell
         sets: sets([8, 8, 8], [12, 12, 12])
     }
 ];
-
-const SET_SECONDS = 40;
-const REST_SECONDS = 90;
-
-/**
- * Builds the `exerciseSets` array, alternating active and rest sets. The sets
- * are spread from the start of the activity and shortened if they would not fit
- * in its duration.
- */
-function buildExerciseSets(exercises, startTimeGMT, activitySeconds) {
-    const completed = exercises.flatMap(({ category, name, sets }) => {
-        if (!EXERCISES_BY_CATEGORY[category]?.[name]) {
-            throw new Error(`Unknown exercise: ${category} / ${name}`);
-        }
-        return sets.map((set) => ({ category, name, ...set }));
-    });
-
-    const planned = completed.length * (SET_SECONDS + REST_SECONDS);
-    const scale = Math.min(1, activitySeconds / planned);
-    let time = DateTime.fromISO(startTimeGMT, { zone: 'utc' });
-    if (!time.isValid) {
-        throw new Error('Invalid activity start time: ' + startTimeGMT);
-    }
-
-    const exerciseSets = [];
-    const add = (seconds, set) => {
-        const duration = Math.round(seconds * scale);
-        exerciseSets.push({
-            ...set,
-            duration,
-            startTime: time.toFormat("yyyy-MM-dd'T'HH:mm:ss.S"),
-            wktStepIndex: null,
-            messageIndex: exerciseSets.length
-        });
-        time = time.plus({ seconds: duration });
-    };
-
-    completed.forEach(({ category, name, reps, kg }, index) => {
-        add(SET_SECONDS, {
-            setType: 'ACTIVE',
-            exercises: [{ category, name, probability: 100 }],
-            repetitionCount: reps,
-            // Garmin stores weights in grams
-            weight: kg === null ? null : Math.round(kg * 1000)
-        });
-        if (index < completed.length - 1) {
-            add(REST_SECONDS, {
-                setType: 'REST',
-                exercises: [],
-                repetitionCount: null,
-                weight: null
-            });
-        }
-    });
-
-    return exerciseSets;
-}
-
-function printSets(exerciseSets) {
-    console.table(
-        exerciseSets
-            .filter((set) => set.setType === 'ACTIVE')
-            .map((set) => ({
-                exercise:
-                    set.exercises?.[0]?.name ?? set.exercises?.[0]?.category,
-                reps: set.repetitionCount,
-                kg: set.weight > 0 ? set.weight / 1000 : 'bodyweight',
-                start: set.startTime
-            }))
-    );
-}
 
 (async function () {
     const GARMIN_USERNAME = process.env.GARMIN_USERNAME;
@@ -146,73 +61,50 @@ function printSets(exerciseSets) {
         );
     }
 
-    const args = process.argv.slice(2);
-    const apply = args.includes('--apply');
-    const activityId = Number(args.find((arg) => /^\d+$/.test(arg)));
-
     const GCClient = new GarminConnect({
         username: GARMIN_USERNAME,
         password: GARMIN_PASSWORD
     });
     await GCClient.login();
 
-    if (!activityId) {
-        const activities = await GCClient.searchActivities({
-            activityType: 'fitness_equipment',
-            subActivityType: 'strength_training',
-            limit: 10
-        });
-        console.table(
-            activities.map(({ activityId, activityName, startTimeLocal }) => ({
-                activityId,
-                activityName,
-                startTimeLocal
-            }))
-        );
-        console.log('Run the script again with one of these activity IDs.');
-        return;
-    }
+    const activity = await GCClient.getActivity({ activityId: ACTIVITY_ID });
+    const start = DateTime.fromISO(activity.summaryDTO.startTimeGMT, {
+        zone: 'utc'
+    });
 
-    const activity = await GCClient.getActivity({ activityId });
-    const type = activity.activityTypeDTO?.typeKey;
-    if (type !== 'strength_training') {
-        throw new Error(
-            `Activity ${activityId} is "${type}", not a strength training`
-        );
-    }
+    const completed = COMPLETED_EXERCISES.flatMap(({ sets, ...exercise }) =>
+        sets.map((set) => ({ ...exercise, ...set }))
+    );
+    // The workout time is shared evenly between the sets, ignoring rest time.
+    // Offsets are whole seconds, so two sets may differ by one second.
+    const offset = (index) =>
+        Math.floor((index * activity.summaryDTO.duration) / completed.length);
 
-    const current = await GCClient.getActivityExerciseSets(activityId);
-    const exerciseSets = buildExerciseSets(
-        COMPLETED_EXERCISES,
-        activity.summaryDTO.startTimeGMT,
-        activity.summaryDTO.duration
+    const exerciseSets = completed.map(
+        ({ category, name, reps, kg }, index) => ({
+            setType: 'ACTIVE',
+            exercises: [{ category, name, probability: 100 }],
+            repetitionCount: reps,
+            weight: kg * 1000, // grams
+            duration: offset(index + 1) - offset(index),
+            startTime: start
+                .plus({ seconds: offset(index) })
+                .toFormat("yyyy-MM-dd'T'HH:mm:ss.S"),
+            wktStepIndex: null,
+            messageIndex: index
+        })
     );
 
-    console.log(`"${activity.activityName}" will get these sets:`);
-    printSets(exerciseSets);
-    console.log(
-        `It currently has ${current.exerciseSets?.length ?? 0} sets ` +
-            '(active and rest), all of which will be replaced.'
-    );
+    // Keep this output if you may want the previous sets back
+    const previous = await GCClient.getActivityExerciseSets(ACTIVITY_ID);
+    console.log('Previous sets:', JSON.stringify(previous));
 
-    if (!apply) {
-        console.log('Preview only. Add --apply to write the sets.');
-        return;
-    }
-
-    // `wx` keeps the backup of a first run from being overwritten by a second
-    const backup = `exercise-sets-${activityId}-${Date.now()}.json`;
-    fs.writeFileSync(backup, JSON.stringify(current, null, 4), { flag: 'wx' });
-    console.log('Previous sets saved to ' + backup);
-
+    // Replaces ALL the sets of the activity. The library has no method for it.
     await GCClient.put(
-        `${GCClient.url.ACTIVITY_BY_ID(activityId)}/exerciseSets`,
-        { activityId, exerciseSets }
+        `${GCClient.url.ACTIVITY_BY_ID(ACTIVITY_ID)}/exerciseSets`,
+        { activityId: ACTIVITY_ID, exerciseSets }
     );
-
-    const saved = await GCClient.getActivityExerciseSets(activityId);
-    console.log('Sets now stored by Garmin Connect:');
-    printSets(saved.exerciseSets ?? []);
+    console.log(`Saved ${exerciseSets.length} sets`);
 })().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
