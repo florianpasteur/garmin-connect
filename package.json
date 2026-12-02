@@ -1,6 +1,6 @@
 {
     "name": "@flow-js/garmin-connect",
-    "version": "1.7.1",
+    "version": "1.7.2",
     "description": "Unofficial TypeScript/JavaScript client for Garmin Connect: read and manage activities, workouts, training plans, health data, gear, courses, goals, badges and dog profiles.",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
