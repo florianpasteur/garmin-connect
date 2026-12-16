@@ -16,6 +16,7 @@ Several sections show the matching page of the Garmin Connect web app, captured 
     -   [Constructor](#constructor)
     -   [Login](#login)
     -   [Multi-Factor Authentication (MFA)](#multi-factor-authentication-mfa)
+    -   [Personal API Key](#personal-api-key)
     -   [Session Management](#session-management)
 -   [User Data](#user-data)
     -   [User Profile](#user-profile)
@@ -169,6 +170,81 @@ and reuse them with `loadToken` / `loadTokenByFile` on later runs so you do not 
 Tokens obtained via MFA may include `mfa_token` and
 `mfa_expiration_timestamp` on the OAuth1 token; these are preserved across
 `exportToken()` / `loadToken()` round-trips.
+
+### Personal API Key
+
+Garmin Connect can issue a Personal API key (Settings → Personal API Key). It
+replaces the username, password and MFA code, and it is meant for reading your
+own data. The key is shown once, and expires after 30 days, 90 days, 180 days or
+a year.
+
+```js
+const { GarminConnect } = require('@flow-js/garmin-connect');
+
+const GCClient = await GarminConnect.fromApiKey(
+    process.env.GARMIN_PERSONAL_API_KEY
+);
+// or: await new GarminConnect(...).loginWithApiKey(key)
+
+const [latest] = await GCClient.getActivities(0, 1);
+```
+
+The key is exchanged for an access token that lasts 24 hours. The client
+exchanges it again when the token is about to run out, or is rejected, so there
+is nothing to refresh yourself. A key exchange that fails with a 5xx or a
+connection error is tried again twice, and the errors it throws never hold the key. `exportToken`, `loadToken` and the token files
+are for password logins and do not apply.
+
+#### `GCClient.personal`
+
+The Personal API serves a smaller set of endpoints than a password login, some
+under other paths, so most methods that work after a password login answer 404
+with a key. `GCClient.personal` wraps the endpoints that Garmin serves to a key.
+Dates are `Date` objects. A day without data answers `null`, and a range an
+empty list. Long ranges are requested in chunks, and the lists joined.
+
+| Method                                    | Returns                               |
+| ----------------------------------------- | ------------------------------------- |
+| `getSettings()`                           | display preferences, time zone, units |
+| `getHeartRateZones()`                     | heart rate zones per sport            |
+| `getWeight(start, end)`                   | every weigh-in in the range           |
+| `getWeightGoals(start, end)`              | weight goals in effect                |
+| `getSteps(start, end)`                    | daily step totals                     |
+| `getStress(start, end)`                   | daily stress levels                   |
+| `getHydration(start, end)`                | daily hydration                       |
+| `getDailySummary(date)`                   | the summary of one day                |
+| `getDailySummaries(start, end)`           | daily summaries                       |
+| `getSleep(date)`                          | the night that ends on `date`         |
+| `getSleepSummaries(start, end)`           | one summary per night                 |
+| `getBodyBattery(start, end)`              | body battery reports                  |
+| `getHeartRate(date)`                      | heart rate through a day              |
+| `getHrv(date)`, `getHrvRange(start, end)` | heart rate variability                |
+| `getMaxMetrics(start, end)`               | max MET (VO2 max) estimates           |
+| `getFitnessAge(date)`                     | fitness age                           |
+| `getNutritionLog(date)`                   | meals logged on a day                 |
+| `getSpo2Acclimation(date)`                | altitude acclimation                  |
+| `getWellnessActivities(start, end)`       | wellness activity totals              |
+
+```js
+const week = await GCClient.personal.getSteps(
+    new Date(Date.now() - 7 * 864e5),
+    new Date()
+);
+```
+
+Responses are Garmin's JSON as it is. They throw unless you signed in with a key.
+The activity methods, `getActivities`, `getActivity` and `getActivityTypes`, work
+unchanged, as do `getHeartRate`, `getHrv` and `getSleep`.
+
+Other limits of the Personal API:
+
+-   It is read only, and the key holds the `FITNESS_READ`, `NUTRITION_READ`,
+    `USER_READ` and `WELLNESS_READ` permissions.
+-   Methods that need the numeric profile id throw, because the key cannot read
+    the social profile. The display name is available.
+-   Use `get(url)` for an endpoint that Garmin documents and the library does not
+    wrap yet.
+-   The key is personal. Do not share it, and Garmin may rate limit it.
 
 ### Session Management
 
