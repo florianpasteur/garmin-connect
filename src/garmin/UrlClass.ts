@@ -15,6 +15,17 @@ export class UrlClass {
         this.GC_API = `https://connectapi.${this.domain}`;
         this.GCX_API = `https://gcx.${this.domain}`;
     }
+    /**
+     * Points the API at the host of the Personal API. It serves the same
+     * service paths as `connectapi`, but only for a Personal API key.
+     */
+    usePersonalApi(): void {
+        this.GC_API = `https://personal.connectapi.${this.domain}`;
+    }
+    /** Exchanges a Personal API key for an access token */
+    get PERSONAL_API_TOKEN() {
+        return `${this.GC_API}/personalapitoken-service/personal-api/personal-api-key/token`;
+    }
     get GARMIN_SSO() {
         return `${this.GARMIN_SSO_ORIGIN}/sso`;
     }

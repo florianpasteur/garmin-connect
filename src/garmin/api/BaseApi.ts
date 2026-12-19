@@ -90,6 +90,37 @@ export class BaseApi {
     }
 
     /**
+     * Signs in with a Personal API key instead of a username and password. Create
+     * the key in the Garmin Connect settings under "Personal API Key". It reads
+     * your own data only, and not every endpoint is open to it.
+     * @param key - The Personal API key
+     * @returns The GarminConnect instance for chaining
+     */
+    async loginWithApiKey(key: string): Promise<this> {
+        this.resetProfileCache();
+        await this.client.loginWithApiKey(key);
+        return this;
+    }
+
+    /**
+     * Creates a client that is already signed in with a Personal API key
+     * @param key - The Personal API key
+     * @param domain - Garmin domain, `garmin.com` by default
+     */
+    static async fromApiKey<T extends BaseApi>(
+        this: new (
+            credentials: GCCredentials | undefined,
+            domain?: GarminDomain
+        ) => T,
+        key: string,
+        domain: GarminDomain = 'garmin.com'
+    ): Promise<T> {
+        const client = new this({ username: '', password: '' }, domain);
+        await client.loginWithApiKey(key);
+        return client;
+    }
+
+    /**
      * Exports OAuth tokens to files in the specified directory
      * @param dirPath - Directory path where token files will be saved
      */
@@ -256,7 +287,13 @@ export class BaseApi {
 
     /** `profileId` of the signed in user, fetched once per session */
     protected async getProfileId(): Promise<GCUserProfileId> {
-        return (await this.getCachedProfile()).profileId;
+        const profileId = (await this.getCachedProfile()).profileId;
+        if (profileId === undefined) {
+            throw new Error(
+                'This needs the profile id, which a Personal API key cannot read'
+            );
+        }
+        return profileId;
     }
 
     /**
@@ -299,7 +336,19 @@ export class BaseApi {
 
     private getCachedProfile(): Promise<ISocialProfile> {
         if (!this.profile) {
-            this.profile = this.getUserProfile().catch((error) => {
+            // A Personal API key cannot read the social profile, only the
+            // settings, which hold the display name but not the profile id.
+            const load = this.client.personalApiKey
+                ? this.client
+                      .get<{ displayName: string }>(
+                          `${this.url.GC_API}/userprofile-service/userprofile/settings`
+                      )
+                      .then(
+                          (s) =>
+                              ({ displayName: s.displayName } as ISocialProfile)
+                      )
+                : this.getUserProfile();
+            this.profile = load.catch((error) => {
                 this.profile = undefined;
                 throw error;
             });

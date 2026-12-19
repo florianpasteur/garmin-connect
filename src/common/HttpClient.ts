@@ -69,6 +69,10 @@ export class HttpClient {
     OAUTH_CONSUMER: IOauth1Consumer | undefined;
     // The token refresh in progress, shared by every request that needs it.
     private pendingRefresh: Promise<void> | undefined;
+    // The Personal API key, when signed in with one instead of a password.
+    personalApiKey: string | undefined;
+    /** Wait before the first new attempt at the key exchange, in milliseconds */
+    personalTokenRetryDelayMs = 500;
     // Minimal in-memory cookie jar. Garmin's SSO carries the login session in
     // cookies, and the MFA verify step requires the same session that received
     // the challenge. axios does not persist cookies on its own, so we replay
@@ -108,7 +112,17 @@ export class HttpClient {
             }
         );
         this.client.interceptors.request.use(async (config) => {
-            if (this.oauth2Token) {
+            // The key exchange authenticates with the key itself.
+            if (
+                this.personalApiKey &&
+                config.url !== this.url.PERSONAL_API_TOKEN
+            ) {
+                await this.renewPersonalTokenSoon();
+            }
+            if (
+                this.oauth2Token &&
+                config.url !== this.url.PERSONAL_API_TOKEN
+            ) {
                 config.headers.Authorization =
                     'Bearer ' + this.oauth2Token.access_token;
             }
@@ -276,6 +290,122 @@ export class HttpClient {
         // ...then exchange OAuth1 for the OAuth2 token used by the API.
         await this.exchange(oauth1);
         return this;
+    }
+
+    /**
+     * Signs in with a Personal API key, created in the Garmin Connect settings.
+     * The key is exchanged for an access token that lasts 24 hours, and is
+     * exchanged again when that one runs out. There is no OAuth1 token.
+     * @param key - The Personal API key
+     */
+    async loginWithApiKey(key: string): Promise<HttpClient> {
+        const trimmed = key?.trim();
+        if (!trimmed) {
+            throw new Error('Missing Personal API key');
+        }
+        this.url.usePersonalApi();
+        this.personalApiKey = trimmed;
+        this.oauth1Token = undefined;
+        this.oauth2Token = undefined;
+        try {
+            await this.exchangePersonalApiKey();
+        } catch (error) {
+            this.personalApiKey = undefined;
+            throw error;
+        }
+        return this;
+    }
+
+    /** Renews the access token a minute before it runs out */
+    private async renewPersonalTokenSoon(): Promise<void> {
+        const expiresAt = this.oauth2Token?.expires_at;
+        if (expiresAt && expiresAt - DateTime.now().toSeconds() < 60) {
+            await this.refreshOauth2TokenOnce();
+        }
+    }
+
+    /**
+     * Trades the Personal API key for an access token. The answer is the bare
+     * JWT as text, whose `exp` claim says when it runs out.
+     */
+    async exchangePersonalApiKey(): Promise<void> {
+        const jwt = await this.requestPersonalToken();
+        const accessToken = String(jwt ?? '').trim();
+        const expiresAt = this.readJwtExpiry(accessToken);
+        const now = DateTime.now().toSeconds();
+        this.oauth2Token = {
+            access_token: accessToken,
+            token_type: 'Bearer',
+            scope: '',
+            jti: '',
+            refresh_token: '',
+            expires_in: Math.round(expiresAt - now),
+            refresh_token_expires_in: 0,
+            expires_at: expiresAt,
+            refresh_token_expires_at: 0,
+            last_update_date: DateTime.now().toLocal().toString(),
+            expires_date: DateTime.fromSeconds(expiresAt).toLocal().toString()
+        };
+    }
+
+    /**
+     * Asks for the access token, trying again when Garmin's token service is
+     * down (5xx) or the connection fails. The errors thrown never hold the
+     * request, which would carry the key in its headers.
+     */
+    private async requestPersonalToken(): Promise<string> {
+        const attempts = 3;
+        for (let attempt = 1; ; attempt++) {
+            try {
+                return await this.post<string>(
+                    this.url.PERSONAL_API_TOKEN,
+                    null,
+                    {
+                        headers: {
+                            Authorization: `ApiKey ${this.personalApiKey}`,
+                            Accept: '*/*'
+                        },
+                        responseType: 'text',
+                        transformResponse: (data) => data
+                    }
+                );
+            } catch (error: any) {
+                const network = axios.isAxiosError(error);
+                const server = /\(5\d\d\)/.test(String(error?.message));
+                if ((network || server) && attempt < attempts) {
+                    await new Promise((resolve) =>
+                        setTimeout(
+                            resolve,
+                            this.personalTokenRetryDelayMs * attempt
+                        )
+                    );
+                    continue;
+                }
+                throw network
+                    ? new Error(
+                          `Personal API token exchange failed: ${
+                              error.code || error.message
+                          }`
+                      )
+                    : error;
+            }
+        }
+    }
+
+    private readJwtExpiry(jwt: string): number {
+        try {
+            const payload = JSON.parse(
+                Buffer.from(jwt.split('.')[1], 'base64url').toString()
+            );
+            if (typeof payload.exp === 'number') {
+                return payload.exp;
+            }
+        } catch (e) {
+            // fall through
+        }
+        throw new Error(
+            'The Personal API token endpoint did not return a JWT with an exp claim'
+        );
     }
 
     private isRateLimitedLoginError(error: unknown): boolean {
@@ -488,6 +618,7 @@ export class HttpClient {
             !!request &&
             !request._retry &&
             !request.url?.startsWith(this.url.OAUTH_URL) &&
+            request.url !== this.url.PERSONAL_API_TOKEN &&
             !!(this.oauth2Token || this.pendingRefresh)
         );
     }
@@ -509,6 +640,10 @@ export class HttpClient {
     }
 
     async refreshOauth2Token() {
+        if (this.personalApiKey) {
+            await this.exchangePersonalApiKey();
+            return;
+        }
         if (!this.OAUTH_CONSUMER) {
             await this.fetchOauthConsumer();
         }

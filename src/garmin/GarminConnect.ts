@@ -1,5 +1,8 @@
 import { GolfScorecard, GolfSummary } from './types/golf';
 import { DogApi } from './api/DogApi';
+import { PersonalApi } from './api/PersonalApi';
+
+export { PersonalApi };
 
 export {
     EventCallback,
@@ -10,6 +13,18 @@ export {
 } from './api/BaseApi';
 
 export default class GarminConnect extends DogApi {
+    private personalApi: PersonalApi | undefined;
+
+    /**
+     * The endpoints of the Personal API. It answers to a Personal API key only,
+     * see `GarminConnect.fromApiKey`.
+     */
+    get personal(): PersonalApi {
+        this.personalApi =
+            this.personalApi || new PersonalApi(this.client, this.url);
+        return this.personalApi;
+    }
+
     /**
      * Retrieves golf summary data
      * @returns Summary of golf activities
